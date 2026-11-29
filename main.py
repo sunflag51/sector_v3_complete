@@ -13,7 +13,9 @@ import requests
 import streamlit as st
 import yfinance as yf
 
-VERSION = '3.0.0'
+VERSION = '3.1.0'
+HISTORY_YEARS = 6
+CLOUD_WEEKS = 78
 US = {'XLB':'素材','XLC':'通信サービス','XLE':'エネルギー','XLF':'金融',
       'XLI':'資本財','XLK':'情報技術','XLP':'生活必需品','XLRE':'不動産',
       'XLU':'公益事業','XLV':'ヘルスケア','XLY':'一般消費財'}
@@ -62,7 +64,7 @@ def normalize_ticker(value, market):
 @st.cache_data(ttl=900, show_spinner=False)
 def market_schedule(calendar, timezone, today):
     end=pd.Timestamp(today)+pd.Timedelta(days=7)
-    start=pd.Timestamp(today)-pd.DateOffset(years=5)-pd.Timedelta(days=14)
+    start=pd.Timestamp(today)-pd.DateOffset(years=HISTORY_YEARS)-pd.Timedelta(days=14)
     cal=mcal.get_calendar(calendar)
     schedule=cal.schedule(start_date=start.date(), end_date=end.date())
     schedule.index=pd.DatetimeIndex(schedule.index).tz_localize(None).normalize()
@@ -86,33 +88,110 @@ def clean_frame(frame, ticker):
     x.index=pd.DatetimeIndex(x.index).tz_localize(None).normalize()
     x=x.sort_index(); x=x.loc[~x.index.duplicated(keep='last')]
     x=x.loc[(x[COLS[:4]]>0).all(axis=1)]
+    x=x.loc[(x.High>=x[['Open','Close','Low']].max(axis=1)) & (x.Low<=x[['Open','Close','High']].min(axis=1))]
     x['Volume']=x.Volume.where(x.Volume>=0)
     if x.empty: raise ValueError('有効な価格なし')
     return x
 
 
+def quality_score(raw, schedule, cutoff):
+    """Choose a complete, internally consistent response; never splice price scales."""
+    days=schedule.index[schedule.index<=pd.Timestamp(cutoff)]
+    x=align(raw,days); w=weekly_bars(x,schedule,pd.Timestamp(cutoff))
+    complete=w[COLS[:4]].notna().all(axis=1)
+    # The current shifted cloud uses the 52 weeks ending 26 weeks ago.
+    window=complete.iloc[-78:-26] if len(complete)>=78 else complete.iloc[:0]
+    cloud_ready=len(window)==52 and bool(window.all())
+    current=bool(len(x) and finite(last(x.Close)))
+    daily_count=int(x.Close.tail(252).count())
+    week_current=bool(len(w) and finite(last(w.Close)))
+    return (current, week_current, cloud_ready, daily_count, int(window.sum()), int(complete.sum()))
+
+
+def verified_weekly_history(daily, native, schedule, asof):
+    """Use provider weekly bars only for missing historical OHLC, not volume.
+    Reject inconsistent adjusted prices. Never use the current/incomplete week.
+    """
+    if native is None or native.empty: return daily, 0, '週足の直接取得なし'
+    wk=native.copy(); wk.index=wk.index.to_period('W-FRI')
+    if wk.index.has_duplicates: return daily,0,'直接週足の週が重複'
+    days=pd.Series(schedule.index,index=schedule.index).groupby(schedule.index.to_period('W-FRI')).last()
+    days=days[days<=asof]
+    if not len(days): return daily,0,'確定週なし'
+    wk=wk.reindex(days.index); wk.index=pd.DatetimeIndex(days.values)
+    common=daily[COLS[:4]].dropna().index.intersection(wk[COLS[:4]].dropna().index)
+    # Check both the older and recent overlapping bars, all OHLC values.
+    # The 1% tolerance is a conservative quality-control heuristic, not a trading signal.
+    if len(common)<12: return daily,0,f'直接週足の照合不足（{len(common)}/12週）'
+    rel=(wk.loc[common,COLS[:4]]/daily.loc[common,COLS[:4]]-1).abs()
+    if not (rel<=.01).all().all(): return daily,0,'直接週足の価格尺度が不一致（OHLC差1%超）'
+    # Only historical cloud input is repaired. Keep the last 26 weeks, and
+    # the entire volume column, exactly as derived from confirmed daily bars.
+    target=days.iloc[-78:-26] if len(days)>=78 else days.iloc[:0]
+    target_dates=pd.DatetimeIndex(target.values)
+    if len(target_dates)!=52: return daily,0,'直接週足の計算区間不足'
+    native_ok=wk.loc[target_dates,COLS[:4]].notna().all(axis=1)
+    # Require all needed missing historical bars to be supplied.
+    d=daily.reindex(daily.index.union(target_dates).sort_values())
+    needed=target_dates[d.loc[target_dates,COLS[:4]].isna().any(axis=1)]
+    if not len(needed): return daily,0,'直接週足による補助不要'
+    if not native_ok.reindex(needed).fillna(False).all(): return daily,0,'直接週足にも必要区間の欠損あり'
+    d.loc[needed,COLS[:4]]=wk.loc[needed,COLS[:4]]
+    d.loc[needed,'Volume']=np.nan
+    # Reindex every intervening scheduled week, avoiding compression across gaps.
+    full=pd.DatetimeIndex(days.values); d=d.reindex(full[full>=d.index.min()])
+    return d,len(needed),f'直接週足を{len(needed)}本補助使用（{len(common)}週のOHLC照合済み・出来高補完なし）'
+
+
 @st.cache_data(ttl=1800,show_spinner=False)
-def download_prices(tickers, cutoff):
-    data={}; errors={}
+def download_prices(tickers, cutoff, schedule):
+    data={}; errors={}; diagnostics={}; native_weeks={}
+    end=(pd.Timestamp(cutoff)+pd.Timedelta(days=1)).strftime('%Y-%m-%d')
+    start=(pd.Timestamp(cutoff)-pd.DateOffset(years=HISTORY_YEARS)).strftime('%Y-%m-%d')
     for offset in range(0,len(tickers),25):
         batch=list(tickers[offset:offset+25]); raw=None
         try:
-            raw=yf.download(batch,period='5y',interval='1d',auto_adjust=True,
+            raw=yf.download(batch,start=start,end=end,interval='1d',auto_adjust=True,
                             group_by='ticker',progress=False,threads=4,timeout=20)
         except Exception: pass
         for t in batch:
+            x=None; notes=[]; source='一括・日付指定'; tried=False
             try:
                 if len(batch)>1 and raw is not None and not isinstance(raw.columns,pd.MultiIndex):
                     raise ValueError('一括取得の銘柄別列が不足')
                 x=clean_frame(raw,t).loc[:cutoff]
                 if x.empty: raise ValueError('確定足なし')
-            except Exception:
+                score=quality_score(x,schedule,cutoff)
+            except Exception as e:
+                notes.append('一括取得: '+str(e)); x=None; score=None
+            if score is None or not all(score[:3]) or score[3]<252:
+                tried=True
                 try:
-                    x=clean_frame(yf.Ticker(t).history(period='5y',interval='1d',auto_adjust=True,timeout=20),t).loc[:cutoff]
-                    if x.empty: raise ValueError('確定足なし')
-                except Exception as e: errors[t]=str(e); continue
+                    y=clean_frame(yf.Ticker(t).history(start=start,end=end,interval='1d',auto_adjust=True,timeout=20),t).loc[:cutoff]
+                    if y.empty: raise ValueError('確定足なし')
+                    sy=quality_score(y,schedule,cutoff)
+                    if score is None or sy>score: x,score,source=y,sy,'個別再取得・日付指定'
+                except Exception as e: notes.append('個別再取得: '+str(e))
+            # Alternate period request if a provider truncates an explicit range.
+            if score is None or not all(score[:3]) or score[3]<252:
+                tried=True
+                try:
+                    y=clean_frame(yf.Ticker(t).history(period='max',interval='1d',auto_adjust=True,timeout=20),t).loc[start:cutoff]
+                    if y.empty: raise ValueError('確定足なし')
+                    sy=quality_score(y,schedule,cutoff)
+                    if score is None or sy>score: x,score,source=y,sy,'個別再取得・最大期間'
+                except Exception as e: notes.append('最大期間再取得: '+str(e))
+            diagnostics[t]={'取得方式':source if x is not None else '取得失敗','個別再取得実施':tried,'取得時の注記':'／'.join(notes) or 'なし'}
+            if x is None: errors[t]='／'.join(notes) or '価格データなし'; continue
             data[t]=x
-    return data,errors
+            if not score[2]:
+                try:
+                    nw=yf.Ticker(t).history(start=start,end=end,interval='1wk',auto_adjust=True,timeout=20)
+                    native_weeks[t]=clean_frame(nw,t)
+                    diagnostics[t]['直接週足取得']='取得あり・照合後に利用'
+                except Exception as e: diagnostics[t]['直接週足取得']='取得失敗: '+str(e)
+            else: diagnostics[t]['直接週足取得']='不要'
+    return data,errors,diagnostics,native_weeks
 
 
 def align(raw,sessions):
@@ -157,6 +236,24 @@ def weekly_bars(df,schedule,asof):
     return pd.DataFrame(records,index=pd.DatetimeIndex(dates),columns=COLS,dtype=float)
 
 
+def history_diagnostics(raw,w,asof):
+    complete=w[COLS[:4]].notna().all(axis=1)
+    window=complete.iloc[-78:-26] if len(complete)>=78 else complete.iloc[:0]
+    missing=window.index[~window].strftime('%Y-%m-%d').tolist()
+    if len(w)<CLOUD_WEEKS: reason=f'週足期間不足（{len(w)}/78本）'
+    elif not bool(window.all()): reason=f'雲計算区間の欠損週 {len(missing)}本'
+    else: reason='雲計算に必要な52週あり'
+    gaps=raw.index[raw[COLS[:4]].isna().any(axis=1)]
+    jumps=raw.Close.pct_change(fill_method=None).abs()
+    abnormal=jumps[jumps>=.4].tail(5)
+    return {'日足開始日':str(raw.index[0].date()) if len(raw) else 'なし',
+            '日足有効本数':int(raw.Close.count()),'直近252日欠損数':int(raw.Close.tail(252).isna().sum()),
+            '週足予定本数':len(w),'週足有効本数':int(complete.sum()),'週足雲計算区間有効本数':int(window.sum()),
+            '週足雲診断':reason,'雲計算区間欠損週': '、'.join(missing) or 'なし',
+            '直近欠損日（最大10）':'、'.join(gaps[-10:].strftime('%Y-%m-%d')) or 'なし',
+            '価格急変要確認（40%以上・最大5日）':'、'.join(abnormal.index.strftime('%Y-%m-%d')) or 'なし'}
+
+
 def compare(a,b,op='>'):
     if not (finite(a) and finite(b)): return None
     return bool(a>=b if op=='>=' else a>b)
@@ -167,8 +264,12 @@ def cloud_label(c,top,bottom):
     return '雲の上' if c>top else '雲の下' if c<bottom else '雲の中'
 
 
-def evaluate(raw,market_df,schedule,asof,sector_df=None):
-    x=indicators(raw); w=weekly_bars(raw,schedule,asof); wi=indicators(w)
+def evaluate(raw,market_df,schedule,asof,sector_df=None,native_week=None):
+    x=indicators(raw); base_w=weekly_bars(raw,schedule,asof)
+    w,used,weekly_note=verified_weekly_history(base_w,native_week,schedule,asof)
+    # Only use verified supplementary bars for the shifted cloud. Other weekly
+    # conditions continue to use the daily-derived confirmed bars.
+    wi=indicators(w); w_calc=w; w=base_w
     ratio=x.Close/market_df.Close.reindex(x.index)
     rs5,rs20,rs60=[ret(ratio,n) for n in (5,20,60)]
     accel=rs20-ret(ratio.iloc[:-5],20)
@@ -187,9 +288,10 @@ def evaluate(raw,market_df,schedule,asof,sector_df=None):
     rs_sector=ret(x.Close/sector_df.Close.reindex(x.index),20) if sector_df is not None else np.nan
     valid_dates=x.Close.dropna().index
     data_date=str(valid_dates[-1].date()) if len(valid_dates) else 'なし'
-    # Insufficient or stale prices never qualify for a ranking or a signal.
-    enough=len(x)>=210 and x.Close.iloc[-210:].notna().all() and market_df.Close.reindex(x.index).iloc[-210:].notna().all()
-    if sector_df is not None: enough=enough and sector_df.Close.reindex(x.index).iloc[-210:].notna().all()
+    # Same rules for both markets. Each indicator enforces its own history;
+    # the latest daily close must match the common date, never forward-fill.
+    enough=bool(len(x) and x.index[-1]==asof and finite(c) and finite(last(market_df.Close.reindex(x.index))))
+    if sector_df is not None: enough=enough and finite(last(sector_df.Close.reindex(x.index)))
     if not enough: state='データ不足・比較対象外'
     elif sector_df is not None:
         if stage and cloud=='雲の上': state='第2ステージ初期・確認候補'
@@ -200,7 +302,7 @@ def evaluate(raw,market_df,schedule,asof,sector_df=None):
     elif n>=3: state='改善初期候補'
     elif r20>mr20: state='市場より底堅い・上昇未確認'
     else: state='改善条件不足'
-    row={'状態':state,'成立数':f'{n}/4（不足{checks.count(None)}）','週足成立数':f'{sn}/5（不足{week_checks.count(None)}）',
+    row={'状態':state,'旧日足成立数':f'{n}/4（不足{checks.count(None)}）','旧週足成立数':f'{sn}/5（不足{week_checks.count(None)}）',
          '5日RS(%)':rs5 if enough else np.nan,'20日RS(%)':rs20 if enough else np.nan,'60日RS(%)':rs60 if enough else np.nan,
          '20日RSの5日改善(ポイント)':accel if enough else np.nan,'20日株価(%)':r20,'市場20日(%)':mr20,
          '市場との差(ポイント)':r20-mr20,'終値':c,'20日線':ma20,'50日線':ma50,'200日線':last(x.MA200),
@@ -214,6 +316,12 @@ def evaluate(raw,market_df,schedule,asof,sector_df=None):
          '20日対セクターRS(%)':rs_sector if enough else np.nan,'データ最終日':data_date,
          '確定週最終日':str(w.index[-1].date()) if len(w) else 'なし'}
     attach_v3(row,x,w,market_df,schedule,enough)
+    row.update(history_diagnostics(raw,w_calc,asof))
+    row.update({'日足由来の週足有効本数':int(w.Close.count()),'補助前の雲診断':history_diagnostics(raw,w,asof)['週足雲診断'],'直接週足補助本数':used,'直接週足照合':weekly_note if native_week is not None else '直接週足の補助なし', '基準日一致':data_date==str(asof.date())})
+    if sector_df is None: row['20日対セクターRS(%)']=np.nan; row['対セクターRSの適用']='対象外（ETF自身）'
+    else: row['対セクターRSの適用']='個別株' 
+    if used:
+        w=w.copy(); w['補助雲A']=wi['雲A'].reindex(w.index); w['補助雲B']=wi['雲B'].reindex(w.index)
     return row, x, w, dc, wc_pairs
 
 
@@ -239,7 +347,10 @@ def rs_chart(asset,comparisons,title):
 
 
 def price_chart(d,title,unit,weekly=False):
-    x=indicators(d); ma=x.Close.rolling(30).mean() if weekly else None; x=x.tail(180)
+    x=indicators(d); ma=x.Close.rolling(30).mean() if weekly else None
+    if weekly and {'補助雲A','補助雲B'}.issubset(d.columns):
+        x['雲A']=d['補助雲A']; x['雲B']=d['補助雲B']
+    x=x.tail(180)
     fig=go.Figure(go.Candlestick(x=x.index,open=x.Open,high=x.High,low=x.Low,close=x.Close,name='価格',
         increasing_line_color='#d62728',increasing_fillcolor='#d62728',decreasing_line_color='#16834a',decreasing_fillcolor='#16834a'))
     lines={'30週線':ma.reindex(x.index)} if weekly else {f'{n}日線':x[f'MA{n}'] for n in (20,50,200)}
@@ -324,12 +435,12 @@ def explain(row):
     if finite(row['20日RS(%)']): parts.append('市場より相対的に強い状態です。' if row['20日RS(%)']>0 else '市場に対して相対的に弱い状態です。')
     if finite(row['20日株価(%)']): parts.append('価格自体は上昇しています。' if row['20日株価(%)']>0 else '価格自体は上昇していません。')
     if finite(row['20日RSの5日改善(ポイント)']): parts.append('最近の相対強度は改善しています。' if row['20日RSの5日改善(ポイント)']>0 else '最近の相対強度の改善は確認できません。')
-    parts.append(f"旧週足条件（参考）は{row['週足成立数']}。日足は{row['日足雲状況']}、週足は{row['週足雲']}です。")
+    parts.append(f"旧週足条件（参考）は{row['旧週足成立数']}。日足は{row['日足雲状況']}、週足は{row['週足雲']}です。")
     return ''.join(parts)
 
 
 def report_row(r):
-    return '｜'.join(f'{k} {fmt(v,signed=True) if isinstance(v,(float,np.floating)) else v}' for k,v in r.items())
+    return '｜'.join(f'{k} '+('対象外（ETF自身）' if k=='20日対セクターRS(%)' and r.get('対セクターRSの適用')=='対象外（ETF自身）' else fmt(v,3 if 'CMF' in k or '上昇率' in k else 2,signed=True) if isinstance(v,(float,np.floating)) else str(v)) for k,v in r.items())
 
 
 # v3: independent, auditable report criteria. Legacy 4/5 criteria are retained.
@@ -389,17 +500,26 @@ def attach_v3(row,x,w,market_df,schedule,enough):
     checks={g:[compare(*p,op='>=' if gi==4 and i==1 else '>') if enough else None for i,p in enumerate(ps)] for gi,(g,ps) in enumerate(zip(GROUPS,pairs))}
     flat=[q for qs in checks.values() for q in qs]; n=flat.count(True); missing=flat.count(None)
     rs,price,long,flow,breakout=checks.values()
-    phase=None
-    if enough and all(q is not None for q in rs+price+long):
+    phase=None; provisional=None
+    core=rs+price+long
+    if enough and all(q is not None for q in core):
         if all(rs) and all(price) and all(long):
             phase=5 if n==18 else 4 if breakout[0] is True else 3
         elif all(rs): phase=2
         elif rs[0] is True: phase=1
         else: phase=0
-    row.update({'旧判定':row['状態'],'状態':PHASES[phase] if phase is not None else 'データ不足・比較対象外',
+    elif enough and all(q is not None for q in rs):
+        # Unknown is never counted as pass; the label is explicitly provisional.
+        if all(rs) and not any(q is False for q in price+long):
+            provisional=4 if breakout[0] is True else 3
+        elif all(rs): provisional=2
+        elif rs[0] is True: provisional=1
+        else: provisional=0
+    status=PHASES[phase] if phase is not None else ('暫定：'+PHASES[provisional] if provisional is not None else '判定保留・一部データ不足' if enough else 'データ不足・比較対象外')
+    row.update({'旧判定':row['状態'],'状態':status,'RS比較可否':'比較可能' if enough and finite(row['20日RS(%)']) else 'データ不足','正式ステージ判定':'判定可能' if phase is not None else '保留','暫定進行区分':provisional if provisional is not None else np.nan,
                 '30週線4週上昇率(%)':slope_pct(row['30週線'],row['30週線4週変化']) if enough else np.nan,
                 '日足雲上限':top,'終値−雲上限/ATR':(c-top)/atr if all(map(finite,[c,top,atr])) and atr>0 else np.nan,
-                '通常週基準出来高比':v['ratio'],'時間補正出来高比':v['adjusted'],'週営業日':v['days'],'週取引時間':v['hours'], '通常週':v['normal'],
+                '通常週基準出来高比':v['ratio'],'時間補正出来高比':v['adjusted'],'時間補正1.5倍（参考のみ）':('基準以上' if v['adjusted']>=1.5 else '基準未満') if finite(v['adjusted']) else '不明','週営業日':v['days'],'週取引時間':v['hours'], '通常週':v['normal'],
                 '18条件成立':n,'18条件未成立':flat.count(False),'18条件不明':missing,
                 '進行区分':phase if phase is not None else np.nan,
                 '252日高値から(%)':last((x.Close/x.High.rolling(252).max()-1)*100)})
@@ -421,7 +541,13 @@ def fill_missing_report(frame):
     for k,value in [('18条件成立',0),('18条件未成立',0),('18条件不明',18)]:
         if k not in frame: frame[k]=value
         else: frame[k]=frame[k].fillna(value).astype(int)
-    if '進行区分' not in frame: frame['進行区分']=np.nan
+    for col in ['進行区分','暫定進行区分']:
+        if col not in frame: frame[col]=np.nan
+    for col,default in [('RS比較可否','データ不足'),('正式ステージ判定','保留')]:
+        if col not in frame: frame[col]=default
+        else: frame[col]=frame[col].fillna(default)
+    for col in ['5日RS(%)','20日RS(%)','60日RS(%)','20日RSの5日改善(ポイント)','20日対セクターRS(%)','30週線4週上昇率(%)']:
+        if col not in frame: frame[col]=np.nan
     return frame
 
 
@@ -429,6 +555,12 @@ def qualified(frame):
     if '進行区分' not in frame: return frame.iloc[:0]
     return frame.loc[frame['進行区分'].notna()].copy()
 
+
+def comparable(frame):
+    return frame.loc[frame['RS比較可否']=='比較可能'].copy() if 'RS比較可否' in frame else frame.iloc[:0]
+
+def preferred_row(row):
+    return row.get('状態') in PREFERRED or (finite(row.get('暫定進行区分')) and row['暫定進行区分']>=2)
 
 def rank_chart(frame,col,title, label='ETF',suffix='%',key=None):
     f=frame.dropna(subset=[col]).sort_values(col,ascending=False) if col in frame else frame.iloc[:0]
@@ -468,10 +600,11 @@ def matrix_chart(frame,label='ETF',key=None):
 def progression_chart(frame,label='ETF',key=None):
     if frame.empty: st.info('進行状況のデータがありません。'); return
     # Ordinal screening groups, not measured historical price or forecast.
-    f=qualified(frame); fig=go.Figure(); colors=['#94a3b8','#94a3b8','#e5a33f','#58a6a6','#278b65','#166534']
+    f=qualified(frame); provisional=frame[frame['暫定進行区分'].notna()]; fig=go.Figure(); colors=['#94a3b8','#94a3b8','#e5a33f','#58a6a6','#278b65','#166534']
     for i,name in enumerate(PHASES):
         subset=f[f['進行区分']==i] if not f.empty else f
         fig.add_trace(go.Bar(y=[name],x=[len(subset)],orientation='h',marker_color=colors[i],text=[str(len(subset))],textposition='outside',cliponaxis=False,customdata=['、'.join(subset[label].astype(str)) if len(subset) else 'なし'],hovertemplate='%{y}<br>%{customdata}<extra></extra>',showlegend=False))
+    fig.add_trace(go.Bar(y=PHASES,x=[int((provisional['暫定進行区分']==i).sum()) for i in range(6)],orientation='h',marker_color='#a5b4fc',name='暫定（正式判定保留）',text=[str(int((provisional['暫定進行区分']==i).sum())) for i in range(6)],textposition='auto')); fig.update_layout(barmode='stack',showlegend=True)
     fig.update_yaxes(categoryorder='array',categoryarray=PHASES,autorange='reversed'); fig.update_xaxes(range=[0,max(2,len(frame)+1)],dtick=1,title='銘柄数')
     st.plotly_chart(style(fig,'第2ステージまでの進行イメージ｜現在の分類',400),use_container_width=True,key=key)
     # An explicitly illustrative price/MA curve. No ticker is placed on this synthetic curve.
@@ -481,12 +614,12 @@ def progression_chart(frame,label='ETF',key=None):
         for a,b,c in [(0,6,'#d1d5db'),(6,12,'#f2d594'),(12,18,'#a8ddbe')]: g.add_vrect(x0=a,x1=b,fillcolor=c,opacity=.22,line_width=0,layer='below')
         g.update_xaxes(tickvals=[3,9,15],ticktext=['下降・底固め','回復初期','上昇構造・突破'],showgrid=False); g.update_yaxes(showticklabels=False)
         st.plotly_chart(style(g,'概念図｜下降 → 回復 → 上昇',310),use_container_width=True,key=str(key)+'_concept')
-    st.caption('各区分は当日の条件による分類で、順番どおりに進む保証はありません。分類不明：'+str(len(frame)-len(f))+'件。')
-    st.dataframe(pd.DataFrame({'進行区分':PHASES,'該当銘柄':['、'.join(f.loc[f['進行区分']==i,label].astype(str)) if not f.empty else '' for i in range(6)]}),hide_index=True,use_container_width=True)
+    st.caption('各区分は当日の条件による分類で、順番どおりに進む保証はありません。分類不明：'+str(len(frame)-len(f))+'件（うち暫定 '+str(len(provisional))+'件）。')
+    st.dataframe(pd.DataFrame({'進行区分':PHASES,'該当銘柄':['、'.join(f.loc[f['進行区分']==i,label].astype(str)) if not f.empty else '' for i in range(6)],'暫定候補':['、'.join(provisional.loc[provisional['暫定進行区分']==i,label].astype(str)) for i in range(6)]}),hide_index=True,use_container_width=True)
 
 
 def narrative(r,unit):
-    if not finite(r.get('進行区分')): return 'データ不足・比較対象外。現在の状態は判断できません。'
+    if not finite(r.get('20日RS(%)')): return '共通基準日の20日RSが不足。比較・総合判定は保留します。' 
     rs=r['20日RS(%)']; change=r['20日RSの5日改善(ポイント)']; p=r['20日株価(%)']; cmf=r['CMF20']; obv=r['OBV20変化']; ad=r['A/D20変化']
     flow=[cmf,obv,ad]; signs=lambda a: 'プラス' if finite(a) and a>0 else 'マイナス' if finite(a) and a<0 else 'ゼロ' if finite(a) else '不明'
     missing=[k for labels in GROUPS.values() for k in labels if r.get('条件：'+k)=='不明']; failed=[k for labels in GROUPS.values() for k in labels if r.get('条件：'+k)=='未成立']
@@ -495,10 +628,12 @@ def narrative(r,unit):
     levels.sort(key=lambda q:q[1]); resistance='、'.join(f'{k} {fmt(v)}{unit}' for k,v in levels) or '今回の比較水準に限り、上側の抵抗候補なし（過去全期間の抵抗は未確認）'
     msg=f"【事実】{r['状態']}。20日RS {fmt(rs,suffix='%',signed=True)}、改善 {fmt(change,suffix='pt',signed=True)}、株価20日 {fmt(p,suffix='%',signed=True)}。30週線4週上昇率 {fmt(r['30週線4週上昇率(%)'],3,'%',True)}。"
     msg+=f"\n\n【解釈】市場に対して{'強い' if rs>0 else '弱い' if rs<0 else '同程度'}値動きです。{'株価自体も上昇しています。' if p>0 else '株価自体の上昇は未確認です。'} CMFは{signs(cmf)}、OBV20変化は{signs(obv)}、A/D20変化は{signs(ad)}。買い・売り圧力の参考で、実際の資金流入額ではありません。"
+    if not finite(r.get('進行区分')): msg+=' 正式なステージ判定は保留です。暫定表示は不明条件が成立したことを意味しません。'
     msg+=f"\n\n【頭上抵抗】{resistance}。"
     if r.get('条件：週終値が直前12確定週高値を突破')=='成立': msg+=' 12週高値は突破済みですが、維持・定着は未確認です。'
     msg+=f"\n\n【未成立】{'、'.join(failed) or 'なし'}。\n\n【不明】{'、'.join(missing) or 'なし'}。"
     if isinstance(r.get('通常週'),(bool,np.bool_)) and not r['通常週']: msg+=' 短縮・祝日週のため出来高条件を保留します。'
+    msg+=f"\n\n【データ診断】{r.get('週足雲診断','不明')}。欠損週：{r.get('雲計算区間欠損週','不明')}。{r.get('直接週足照合','')}。"
     return msg
 
 
@@ -520,7 +655,7 @@ def flow_matrix(frame,label='ETF',key=None):
     cols=['CMF20','CMF20の5日変化','OBV20変化','OBV20の5日変化','A/D20変化','A/D20の5日変化']
     z=[]; txt=[]
     for _,r in frame.iterrows():
-        vals=[r.get(k,np.nan) if finite(r.get('進行区分')) else np.nan for k in cols]
+        vals=[r.get(k,np.nan) if finite(r.get('20日RS(%)')) else np.nan for k in cols]
         z.append([0 if not finite(v) else 1 if v<0 else 2 if v==0 else 3 for v in vals]); txt.append([fmt(v,3 if i<2 else 2,signed=True) if finite(v) else '?' for i,v in enumerate(vals)])
     colors=['#b6bdc7','#e9a5a5','#f2d594','#a8ddbe']
     fig=go.Figure(go.Heatmap(z=z,x=['CMF','5日差','OBV','5日差 ','A/D','5日差  '],y=frame[label].astype(str),zmin=-.5,zmax=3.5,colorscale=[[j/4,col] for i,col in enumerate(colors) for j in (i,i+1)],text=txt,texttemplate='%{text}',textfont=dict(color='#111',size=11),showscale=False,xgap=3,ygap=3,hovertemplate='%{y} %{x}: %{text}<extra></extra>'))
@@ -531,7 +666,7 @@ def flow_matrix(frame,label='ETF',key=None):
 
 def resistance_chart(r,unit,key):
     c=r.get('終値'); wc=r.get('週終値')
-    if not finite(r.get('進行区分')) or not finite(c) or not finite(wc): return
+    if not finite(r.get('20日RS(%)')) or not finite(c) or not finite(wc): return
     levels=[(k,r.get(k),c) for k in ('20日線','50日線','200日線','日足雲上限')]+[(k,r.get(k),wc) for k in ('30週線','週足雲上限','上抜け基準')]
     levels=[(k,v,100*(v/base-1)) for k,v,base in levels if finite(v) and base>0]
     if not levels: return
@@ -545,20 +680,23 @@ def resistance_chart(r,unit,key):
 def auto_report(summary,stock_table,mx,mw,unit,asof,expected,market):
     st.subheader('初心者向け総合自動分析レポート')
     st.caption(f'分析基準日 {asof.date()}｜予定最新日 {expected.date()}｜ルール方式・外部AI/API不要')
-    f=qualified(summary); wm=last(mw.Close.rolling(30).mean()); wd=last(mw.Close.rolling(30).mean().diff(4)); wc=last(mw.Close); mr=ret(mx.Close,20)
-    shape=f[f['進行区分']>=3] if not f.empty else f; early=f[f['進行区分']==2] if not f.empty else f
-    cols=st.columns(3); cols[0].metric('市場20日騰落',fmt(mr,suffix='%',signed=True)); cols[1].metric('第2ステージの形以上',f'{len(shape)}/{len(summary)}'); cols[2].metric('改善初期',f'{len(early)}/{len(summary)}')
+    f=comparable(summary); formal=qualified(summary); wm=last(mw.Close.rolling(30).mean()); wd=last(mw.Close.rolling(30).mean().diff(4)); wc=last(mw.Close); mr=ret(mx.Close,20)
+    shape=formal[formal['進行区分']>=3]; early=formal[formal['進行区分']==2]; tentative=summary[summary['暫定進行区分']>=3]
+    st.caption(f'RS比較 {len(f)}/{len(summary)}｜正式分類 {len(formal)}/{len(summary)}｜第2ステージ形以上の暫定候補 {len(tentative)}')
+    if len(tentative): st.write('**暫定候補（正式判定保留）：** '+ '、'.join(tentative['セクター'].astype(str)))
+    cols=st.columns(3); cols[0].metric('市場20日騰落',fmt(mr,suffix='%',signed=True)); cols[1].metric('正式分類：第2ステージの形以上',f'{len(shape)}/{len(summary)}'); cols[2].metric('正式分類：改善初期',f'{len(early)}/{len(summary)}')
     if all(map(finite,[wm,wd,wc])):
         msg='週足上昇基調' if wc>wm and wd>0 else '長期線上向き・株価調整中' if wc<=wm and wd>0 else '週足弱含み' if wc<=wm and wd<=0 else '条件混在・回復確認待ち'
         st.write(f'**市場：{msg}**。週終値 {fmt(wc)}、30週線 {fmt(wm)}、4週上昇率 {fmt(slope_pct(wm,wd),3,"%",True)}。市場の将来方向は未確定です。')
     else: st.warning('市場の週足データ不足。')
     if len(f):
         leader=shape.sort_values(['18条件成立','20日RS(%)','20日RSの5日改善(ポイント)'],ascending=False).iloc[0] if len(shape) else None
-        improver=f.sort_values('20日RSの5日改善(ポイント)',ascending=False).iloc[0]
+        ranked_improvers=f.dropna(subset=['20日RSの5日改善(ポイント)']).sort_values('20日RSの5日改善(ポイント)',ascending=False)
+        improver=ranked_improvers.iloc[0] if len(ranked_improvers) else None
         st.write(f'**上昇構造の監視候補：** {leader["ETF"]} {leader["セクター"]}（成立数→20日RS→改善幅の順で比較）' if leader is not None else '**上昇構造の監視候補：** なし')
-        st.write(f'**RS改善幅首位：** {improver["ETF"]} {improver["セクター"]} {fmt(improver["20日RSの5日改善(ポイント)"],suffix="pt",signed=True)}。改善幅だけで上昇転換とは判定しません。')
-    if len(f)!=len(summary): st.warning(f'比較可能 {len(f)}/{len(summary)}。不足銘柄は順位から除外。')
-    rank_chart(f,'30週線4週上昇率(%)','30週移動平均線の4週間上昇率',key='report_slope')
+        if improver is not None: st.write(f'**RS改善幅首位：** {improver["ETF"]} {improver["セクター"]} {fmt(improver["20日RSの5日改善(ポイント)"],suffix="pt",signed=True)}。改善幅だけで上昇転換とは判定しません。')
+    if len(f)!=len(summary): st.warning(f'比較可能 {len(f)}/{len(summary)}。RS不足銘柄はRS順位から除外。週足雲不足のみでは除外しません。')
+    rank_chart(summary,'30週線4週上昇率(%)','30週移動平均線の4週間上昇率',key='report_slope')
     st.caption('計算式：（現在の30週線 ÷ 4週前の30週線 − 1）×100。0に近い上向きと大きな上向きを区別できます。')
     matrix_chart(summary,key='report_matrix'); progression_chart(summary,key='report_progress'); flow_matrix(summary,key='report_flow')
     rank_chart(f,'20日RS(%)','市場に対する20日RS',key='report_rs'); rank_chart(f,'20日RSの5日改善(ポイント)','RSの改善速度',suffix='pt',key='report_accel')
@@ -569,8 +707,8 @@ def auto_report(summary,stock_table,mx,mw,unit,asof,expected,market):
         for _,r0 in summary.iterrows(): parts.append(str(r0['ETF'])+' '+str(r0['セクター'])+'\n'+narrative(r0.to_dict(),unit))
     if not stock_table.empty:
         st.subheader('探索した個別株の比較'); st.caption('③の探索結果を使用。所属未確認は参考。')
-        fs=qualified(stock_table)
-        rank_chart(fs,'30週線4週上昇率(%)','個別株の30週線4週間上昇率',label='銘柄',key='report_stock_slope'); matrix_chart(stock_table,label='銘柄',key='report_stock_matrix')
+        fs=comparable(stock_table)
+        rank_chart(stock_table,'30週線4週上昇率(%)','個別株の30週線4週間上昇率',label='銘柄',key='report_stock_slope'); matrix_chart(stock_table,label='銘柄',key='report_stock_matrix')
         rank_chart(fs,'20日対セクターRS(%)','選択セクターに対する20日RS',label='銘柄',key='report_stock_rs')
         pick=st.selectbox('自動解説する個別株',stock_table['銘柄'].tolist(),key='auto_stock_'+market)
         rr=stock_table.loc[stock_table['銘柄']==pick].iloc[0].to_dict(); st.caption(str(rr.get('所属',''))); detail_report(rr,unit); resistance_chart(rr,unit,'report_resistance_stock')
@@ -601,7 +739,7 @@ def main():
     except Exception as e: st.error(f'取引日カレンダーの取得エラー：{e}'); return
     expected=closed[-1]
     with st.spinner('市場とセクターの確定日足を取得中…'):
-        data,errors=download_prices(tuple([benchmark,*sectors]),str(expected.date()))
+        data,errors,fetch_info,native_weeks=download_prices(tuple([benchmark,*sectors]),str(expected.date()),schedule)
     if benchmark not in data: st.error(f'{benchmark}の価格を取得できません。再取得してください。'); return
     observed=data[benchmark].index.intersection(closed)
     if observed.empty: st.error('市場の確定足がありません'); return
@@ -611,14 +749,19 @@ def main():
     if asof!=expected: st.warning('市場データの更新が遅れています。最新の相場を示すものではありません。')
     rows=[]; details={}; aligned={}
     for t,name in sectors.items():
-        if t not in data: rows.append({'ETF':t,'セクター':name,'状態':'データ不足・比較対象外'}); continue
+        if t not in data: rows.append({'ETF':t,'セクター':name,'状態':'データ不足・比較対象外',**fetch_info.get(t,{})}); continue
         d=align(data[t],sessions); aligned[t]=d
-        result=evaluate(d,market_df,schedule,asof); details[t]=result; rows.append({'ETF':t,'セクター':name,**result[0]})
+        result=evaluate(d,market_df,schedule,asof,native_week=native_weeks.get(t)); result[0].update(fetch_info.get(t,{})); details[t]=result; rows.append({'ETF':t,'セクター':name,**result[0]})
     summary=fill_missing_report(pd.DataFrame(rows)); rankcol=f'{lookback}日RS(%)'
     if rankcol not in summary: summary[rankcol]=np.nan
     summary=summary.sort_values(rankcol,ascending=False,na_position='last').reset_index(drop=True)
     valid=summary.loc[summary[rankcol].notna(),'ETF'].tolist()
     if len(valid)!=len(sectors): st.warning(f'比較可能：{len(valid)}/{len(sectors)}業種。全業種の順位ではありません。欠損銘柄は順位から除外します。')
+    with st.expander('データ取得・週足の雲の診断',expanded=bool(len(qualified(summary))<len(summary))):
+        st.caption('日米共通：6年の日付指定 → 不足時に個別再取得 → 最大期間再取得。欠損は補完せず、最も条件のそろった一つの取得結果を採用します。日足由来の雲が不足する場合のみ、価格尺度を照合した直接週足で過去の雲計算を補助します。')
+        diagcols=['ETF','セクター','RS比較可否','正式ステージ判定','基準日一致','日足開始日','日足有効本数','週足予定本数','週足有効本数','週足雲計算区間有効本数','週足雲診断','日足由来の週足有効本数','補助前の雲診断','直接週足補助本数','直接週足照合','直接週足取得','雲計算区間欠損週','直近欠損日（最大10）','価格急変要確認（40%以上・最大5日）','取得方式','個別再取得実施','取得時の注記']
+        st.dataframe(summary[[k for k in diagcols if k in summary]],hide_index=True,use_container_width=True)
+        st.caption('週足雲の52本区間は26週前までの52確定週。欠損の理由が祝日カレンダーか配信欠損かは別途確認が必要です。40%以上の急変は分割等の確認用で、自動修正しません。')
     if errors:
         with st.expander('取得エラー'): st.write(errors)
     a,b,c,e,d=st.tabs(['① 市場とセクター','② 指標と週足の壁','③ セクター内の個別株','④ 自動分析レポート','⑤ ChatGPTに相談（任意）'])
@@ -637,7 +780,7 @@ def main():
             fig.update_yaxes(autorange='reversed'); fig.add_vline(x=0,line_color='#777'); fig.update_layout(showlegend=False)
             st.plotly_chart(style(fig,f'{lookback}営業日 RS順位',max(390,34*len(valid)+130),'業種'),use_container_width=True)
             st.write('**RS上位：**'+'、'.join(sectors[t] for t in valid[:3]))
-        cols=['ETF','セクター','状態','18条件成立','18条件未成立','18条件不明','30週線4週上昇率(%)',rankcol,'市場との差(ポイント)','日足雲状況','雲までATR','CMF20','CMF20の5日変化','OBV20変化','OBV20の5日変化','A/D20変化','A/D20の5日変化','20日平均売買代金（概算）','データ最終日']
+        cols=['ETF','セクター','状態','RS比較可否','正式ステージ判定','18条件成立','18条件未成立','18条件不明','30週線4週上昇率(%)',rankcol,'市場との差(ポイント)','日足雲状況','雲までATR','CMF20','CMF20の5日変化','OBV20変化','OBV20の5日変化','A/D20変化','A/D20の5日変化','20日平均売買代金（概算）','データ最終日']
         st.dataframe(summary[[k for k in cols if k in summary]],hide_index=True,use_container_width=True)
         with st.expander('全業種の詳細数値'): st.dataframe(summary,hide_index=True,use_container_width=True)
         st.download_button('セクター比較CSVを保存',summary.to_csv(index=False).encode('utf-8-sig'),f'sectors_{market}.csv','text/csv')
@@ -648,8 +791,8 @@ def main():
             if not finite(line.iloc[0]): continue
             fig.add_trace(go.Scatter(x=line.index,y=line/line.iloc[0]*100,name=sectors[t],connectgaps=False))
         fig.add_hline(y=100,line_dash='dash'); st.plotly_chart(style(fig,'全業種の相対強度（共通初日=100）',520,'RS'),use_container_width=True)
-        st.write('市場より底堅い＝市場より下がりにくい場合も含みます。状態はv3の18条件判定です。旧4/5条件は詳細数値に保存しています。④に自動分析があります。')
-        rank_chart(qualified(summary),'30週線4週上昇率(%)','30週移動平均線の4週間上昇率',key='main_slope')
+        st.write('市場より底堅い＝市場より下がりにくい場合も含みます。状態はv3.1の18条件判定です。暫定区分は正式判定と分離しています。旧4/5条件は詳細数値に保存しています。④に自動分析があります。')
+        rank_chart(summary,'30週線4週上昇率(%)','30週移動平均線の4週間上昇率',key='main_slope')
         matrix_chart(summary,key='main_matrix')
         progression_chart(summary,key='main_progress')
     with b:
@@ -670,7 +813,7 @@ def main():
             st.write('CMF20は出来高と終値位置から見た売買圧力。OBVは上昇日と下落日の出来高の累積差、A/Dは終値位置を加味した累積売買圧力です。ETF自体の出来高であり、業種への実際の資金流入額ではありません。')
     stock_table=pd.DataFrame(); stock_details={}; stock_sector=None
     with c:
-        preferred=[t for t in valid if details[t][0]['状態'] in PREFERRED]
+        preferred=[t for t in valid if preferred_row(details[t][0])]
         show_all=st.checkbox('改善条件外の業種も調査する（参考）',value=False,key=f'all_{market}')
         options=valid if show_all else preferred
         if not options: st.info('改善初期・第2ステージ初期のセクターがありません。参考調査は上のチェックを選択してください。')
@@ -720,13 +863,13 @@ def main():
                 tickers=tuple(all_t[:100]); st.caption(f'自動候補 {len(auto)}件／CSV {len(csv)}件／手入力 {len(entered)}件／実際の探索 {len(tickers)}件。所属不明の手入力・CSV銘柄は参考比較です。')
                 if not tickers: st.info('左の入力欄に銘柄コードを追加してください。')
                 else:
-                    with st.spinner(f'{len(tickers)}銘柄の価格を取得中…'): prices,stock_errors=download_prices(tickers,str(expected.date()))
+                    with st.spinner(f'{len(tickers)}銘柄の価格を取得中…'): prices,stock_errors,stock_fetch,stock_weekly=download_prices(tickers,str(expected.date()),schedule)
                     stock_rows=[]
                     for t in tickers:
                         membership='JPX業種確認' if t in known else 'ETF上位保有' if t in auto and market=='米国株' else '所属未確認（参考）'
                         base={'銘柄':t,'名称':names.get(t,''),'セクターETF':chosen,'所属':membership}
-                        if t not in prices: stock_rows.append({**base,'状態':'データ不足・比較対象外'}); continue
-                        raw=align(prices[t],sessions); result=evaluate(raw,market_df,schedule,asof,aligned[chosen]); stock_details[t]=(raw,result)
+                        if t not in prices: stock_rows.append({**base,'状態':'データ不足・比較対象外',**stock_fetch.get(t,{})}); continue
+                        raw=align(prices[t],sessions); result=evaluate(raw,market_df,schedule,asof,aligned[chosen],native_week=stock_weekly.get(t)); result[0].update(stock_fetch.get(t,{})); stock_details[t]=(raw,result)
                         stock_rows.append({**base,**result[0]})
                     stock_table=fill_missing_report(pd.DataFrame(stock_rows))
                     if '20日対セクターRS(%)' in stock_table: stock_table=stock_table.sort_values(['20日対セクターRS(%)','20日RS(%)'],ascending=False,na_position='last')
@@ -749,7 +892,7 @@ def main():
         st.subheader('ChatGPTに渡す相談文（任意）'); st.write('下のコード枠のコピーアイコンでコピーし、ChatGPTへ貼り付けてください。')
         if not details: st.warning('相談用データなし')
         else:
-            options=list(details); default=stock_sector if stock_sector in options else next((t for t in valid if details[t][0]['状態'] in PREFERRED),options[0])
+            options=list(details); default=stock_sector if stock_sector in options else next((t for t in valid if preferred_row(details[t][0])),options[0])
             selected=st.selectbox('相談するセクター',options,index=options.index(default),format_func=lambda t:f'{t}｜{sectors[t]}',key=f'chat_{market}')
             stock_report='個別株：指定なし'
             if selected==stock_sector and not stock_table.empty:
@@ -759,14 +902,14 @@ def main():
                 pick=st.text_input('個別株コード（任意・未比較）',key=f'chatmanual_{market}_{selected}')
                 if pick: stock_report=f'個別株 {pick}（価格未取得）'
             report='\n'.join([f'【{market}市場・セクター改善の相談 v{VERSION}】',f'分析日：{asof.date()}／予定最新確定日：{expected.date()}／通貨：{unit}',
-                f'市場 {bname}｜20日 {fmt(ret(mx.Close,20),suffix="%",signed=True)}｜30週線 {fmt(last(mw.Close.rolling(30).mean()))}｜30週線4週変化 {fmt(last(mw.Close.rolling(30).mean().diff(4)),signed=True)}｜252日高値から {fmt(last((mx.Close/mx.High.rolling(252).max()-1)*100),suffix="%")}',
+                f'市場 {bname}｜日終値 {fmt(last(mx.Close))}｜週終値 {fmt(last(mw.Close))}｜20日 {fmt(ret(mx.Close,20),suffix="%",signed=True)}｜30週線 {fmt(last(mw.Close.rolling(30).mean()))}｜30週線4週変化 {fmt(last(mw.Close.rolling(30).mean().diff(4)),signed=True)}｜252日高値から {fmt(last((mx.Close/mx.High.rolling(252).max()-1)*100),suffix="%")}',
                 f'【{len(sectors)}セクターの状況】比較可能 {len(valid)}業種',*[report_row(r.to_dict()) for _,r in summary.iterrows()],
                 '【選択セクター】',f'{selected} {sectors[selected]}',report_row(details[selected][0]),stock_report,
                 '【ChatGPTへのお願い】', 'このデータだけを使い、初心者向けの自然な日本語で最初に結論を説明してください。市場全体、業種の改善、RS・CMF・OBV・A/D、週足の抵抗、第2ステージ成立・未成立条件を分けてください。データ不足や日付不一致を明記し、資金流入や利益を保証せず、事実と解釈を区別してください。'])
             st.code(report,language=None); st.download_button('相談文をテキストで保存',report.encode('utf-8'),f'consult_{market}.txt','text/plain')
     with st.expander('判定ルールと注意点'):
         st.write('v3：RS4・株価2・長期4・売買圧力6・高値出来高2の計18条件。RS4、株価2、長期4が成立すると第2ステージの形、高値突破で追加確認、18条件成立で全条件成立。旧日足4・週足5条件も参考として保存。独自スクリーニングであり一般的な第2ステージの全定義ではありません。')
-        st.write('出来高は直前10通常週（5営業日・短縮なし）平均の1.5倍。短い週は正式条件を不明とし、時間補正比は参考。欠損を補完しません。')
+        st.write('出来高は直前10通常週（5営業日・短縮なし）平均の1.5倍。短い週は正式条件を不明とし、時間補正比は参考。欠損を補完しません。RSは必要期間がそろえば比較でき、週足雲の不足だけで除外しません。暫定区分は正式判定ではありません。')
         st.write('日足は取引カレンダーの終了20分後を対象とします。祝日や米国短縮取引も考慮します。週足は予定された最終営業日までのデータを使用します。カレンダーの臨時変更や価格提供元の遅れはあり得ます。欠損を前日価格で補いません。')
         st.write('RSは配当・分割調整後のETF価格比です。価格は実際の現在の注文価格とは異なる場合があります。日本の業種ETFには売買が少ないものもあるため、出来高条件やCMFなどを過信しないでください。平均売買代金は調整後終値×出来高による概算で、実際の取引代金ではありません。')
         st.write('週足一目均衡表は26本先行表示された雲をその日付で照合します。雲の両線がそろわない場合は判定しません。条件の成立数は上昇確率ではなく、将来の利益は保証されません。')
