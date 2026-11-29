@@ -13,7 +13,7 @@ import requests
 import streamlit as st
 import yfinance as yf
 
-VERSION = '3.2.0'
+VERSION = '3.3.0'
 HISTORY_YEARS = 6
 CLOUD_WEEKS = 78
 PRICE_TOL = .01  # comparison only; never rescale to force agreement
@@ -21,6 +21,32 @@ PATCH_TOL = .002
 JUMP_FACTOR = 1.4
 # Issuer disclosures: https://nextfunds.jp/news/2026/pd_260330a.html
 KNOWN_SPLITS = {'1306.T': ('2026-04-01', 10), '1629.T': ('2026-04-01', 500)}
+# Both ETFs traded on the NEW unit scale from the ex-date 2026-03-30.
+# Actual JPX regular-session OHLC, normalized to the new unit scale.
+# Volume is in units on the new scale, not number of board lots.
+SPLIT_EX_DATE = pd.Timestamp('2026-03-30')
+SPLIT_EFFECTIVE = pd.Timestamp('2026-04-01')
+SPLIT_ANCHORS = {
+ '1306.T': {'2026-03-27': (379.9,384.8,377.7,382.7,20778200),
+            '2026-03-30': (370,376.4,367.4,376.4,7975490),
+            '2026-03-31': (371.3,379.3,369.1,371.4,25178030),
+            '2026-04-01': (383.5,389.2,381.3,389.2,19862090)},
+ '1629.T': {'2026-03-27': (284.5,289,281.9,288.6,993000),
+            '2026-03-30': (283,289.8,264.1,283.8,506020),
+            '2026-03-31': (286.9,286.9,274.9,274.9,818280),
+            '2026-04-01': (287,288.7,282.1,288.7,553490)},
+}
+SPLIT_SOURCE_URLS = {
+ '2026-03-27':'https://www.jpx.co.jp/markets/statistics-equities/daily/t13vrt000000shm5-att/stq_20260327.pdf',
+ '2026-03-30':'https://www.jpx.co.jp/markets/statistics-equities/daily/t13vrt000000smz1-att/stq_20260330.pdf',
+ '2026-03-31':'https://www.jpx.co.jp/markets/statistics-equities/daily/t13vrt000000sqju-att/stq_20260331.pdf',
+ '2026-04-01':'https://www.jpx.co.jp/markets/statistics-equities/daily/t13vrt000000swcd-att/stq_20260401.pdf',
+}
+JPX_SECOND_DATE = pd.Timestamp('2025-12-17')
+JPX_SECOND_URL = 'https://www.jpx.co.jp/markets/statistics-equities/daily/t13vrt000000cvpl-att/stq_20251217.pdf'
+# JPX 1-172, regular session: preceding close = 33540 - 170.
+JPX_SECOND = {'1632.T': (33310,33540,33130,33540,33370)}
+
 # JPX 株式相場表 2025-10-24, p.1-172, 立会市場・普通取引 (not ToSTNeT).
 # Actual exchange OHLC (morning open, max high, min low, afternoon close)
 # and prior close derived from published net change. No NAV/estimated values.
@@ -170,6 +196,88 @@ def cloud_window(w):
     return w.iloc[-78:-26] if len(w)>=78 else w.iloc[:0]
 
 
+def split_anchor_audit(frame,ticker):
+    """JPX reference ratios on the new unit scale. Adjusted prices differ
+    from exchange prices by a common distribution adjustment near the event.
+    No price or volume is filled here. Returns auditable numeric rows."""
+    refs=SPLIT_ANCHORS.get(ticker,{})
+    out=[]
+    for date,values in refs.items():
+        d=pd.Timestamp(date); ref=pd.Series(values[:4],index=COLS[:4],dtype=float)
+        if d not in frame.index: continue
+        v=frame.loc[d,COLS[:4]].astype(float); ratios=v/ref
+        f=float(ratios.median()); spread=float((ratios/f-1).abs().max()) if finite(f) and f>0 else np.nan
+        out.append({'日付':date,'取得終値':float(v.Close),'東証分割換算終値':float(ref.Close),'OHLC倍率':f,
+                    'OHLC倍率最大誤差(%)':100*spread,'取得出来高':float(frame.loc[d,'Volume']),
+                    '東証分割換算出来高':values[4]})
+    return pd.DataFrame(out)
+
+
+def normalize_known_split(frame,ticker,raw=None):
+    """Use exact JPX OHLC on all four event days, including the actual ex-date.
+    Require observed ratios to be uniform over OHLC and compatible with the
+    disclosed split, not an estimated scaling. Never bridge other jumps.
+    A dividend-adjustment factor is obtained from observed post-event OHLC,
+    and independently checked against provider Adj Close/Close where present.
+    No guessed factors and no blanket multiplication of the whole history.
+    """
+    if ticker not in SPLIT_ANCHORS or frame.empty or frame.index[-1]<SPLIT_EFFECTIVE:
+        return frame,False,'公式分割照合対象外'
+    a=split_anchor_audit(frame,ticker)
+    if len(a)!=4: return frame,False,'公式照合4営業日不足'
+    if not (a['OHLC倍率最大誤差(%)']<=PATCH_TOL*100).all(): return frame,False,'東証OHLCの形状不一致'
+    f=float(a['OHLC倍率'].iloc[-1]); R=float(KNOWN_SPLITS[ticker][1]); factors=[1.,R,1/R]
+    # Latest regime must be the actual new unit scale (with distributions).
+    if not .80<=f<=1.02: return frame,False,'分割後の調整係数が想定範囲外'
+    if raw is not None:
+        d=SPLIT_EFFECTIVE
+        if d not in raw.index or not {'Adj Close','Dividends','Stock Splits'}.issubset(raw.columns):
+            return frame,False,'未調整価格・調整情報不足'
+        row=raw.loc[d]; rf=float(row['Adj Close']/row.Close)
+        ref=np.array(SPLIT_ANCHORS[ticker][str(d.date())][:4]); rv=row[COLS[:4]].to_numpy(dtype=float)
+        if not (np.abs(rv/ref-1)<=PATCH_TOL).all() or not finite(rf) or abs(rf/f-1)>PATCH_TOL:
+            return frame,False,'分割後の未調整OHLC・調整係数不一致'
+        event=raw.loc['2026-03-27':'2026-04-01']
+        if len(event)!=4 or event[['Dividends','Stock Splits']].isna().any().any() or (event.Dividends!=0).any():
+            return frame,False,'分割周辺の配当情報が不明または配当あり'
+        if not event['Stock Splits'].map(lambda v:v==0 or abs(v/R-1)<1e-6).all():
+            return frame,False,'公式比率と異なる分割情報'
+    # The two transition days can have distinct provider scale errors; 3/30
+    # and 3/31 are corrected individually, never forced to one common factor.
+    multipliers=[]
+    for q in a['OHLC倍率']:
+        matches=[k for k in factors if abs(q*k/f-1)<=PATCH_TOL]
+        if len(matches)!=1: return frame,False,'公式分割比率では説明できない倍率'
+        multipliers.append(matches[0])
+    if multipliers[-1]!=1.: return frame,False,'分割後の価格尺度不一致'
+    # Only modify earlier regime and the two documented transition sessions.
+    if not any(k!=1 for k in multipliers):
+        return frame,False,'公式4日OHLCと一致・倍率変更不要'
+    if raw is None: return frame,False,'補正前の未調整価格情報なし（安全のため保留）'
+    out=frame.copy(); out[COLS]=out[COLS].astype(float)
+    masks=[out.index<SPLIT_EX_DATE,out.index==SPLIT_EX_DATE,out.index==pd.Timestamp('2026-03-31')]
+    labels=['権利落ち前','3/30','3/31']; changes=[]
+    for i,(mask,k) in enumerate(zip(masks,multipliers[:3])):
+        if k==1: continue
+        out.loc[mask,COLS[:4]]*=k
+        # Volume is not necessarily adjusted in the same way as OHLC by Yahoo.
+        # Only use a documented unit scale if it matches the official anchor.
+        obs=float(a['取得出来高'].iloc[i]); expected=float(a['東証分割換算出来高'].iloc[i]); vm=[z for z in factors if finite(obs) and obs>0 and abs(obs*z/expected-1)<=PATCH_TOL]
+        if i==0:
+            # One volume anchor cannot prove six years of volume history.
+            out.loc[mask,'Volume']=np.nan
+        elif len(vm)==1: out.loc[mask,'Volume']*=vm[0]
+        else: out.loc[mask,'Volume']=np.nan
+        changes.append(f'{labels[i]} ×{k:g}')
+    check=split_anchor_audit(out,ticker)
+    if len(check)!=4 or not ((check['OHLC倍率']/f-1).abs()<=PATCH_TOL).all() or not (check['OHLC倍率最大誤差(%)']<=PATCH_TOL*100).all():
+        return frame,False,'補正後の東証照合不一致'
+    if len(price_jumps(out)) or not out.loc[out.index>=SPLIT_EFFECTIVE,COLS[:4]].equals(frame.loc[frame.index>=SPLIT_EFFECTIVE,COLS[:4]].astype(float)):
+        return frame,False,'補正後も急変あり／最新側の価格変更'
+    out.attrs['price_alert_dates']=[]
+    return out,True,'東証4日OHLC・公式比率・分割後の未調整価格照合済み：'+'、'.join(changes)+'（過去の補正出来高は保留）'
+
+
 def quality_score(raw, schedule, cutoff):
     days=schedule.index[schedule.index<=pd.Timestamp(cutoff)]
     x=safe_prices(align(raw,days)); w=weekly_bars(x,schedule,pd.Timestamp(cutoff))
@@ -194,6 +302,9 @@ def patch_daily(base, candidate, target):
     """
     target=pd.Timestamp(target)
     if target in base.index or target not in candidate.index: return base,False,'対象日なし／既存足あり'
+    q=candidate.loc[target,COLS[:4]].astype(float)
+    if not np.isfinite(q).all() or not (q>0).all() or q.High<q[['Open','Close','Low']].max() or q.Low>q[['Open','Close','High']].min():
+        return base,False,'対象日のOHLCが不正／不足'
     common=base.index.intersection(candidate.index)
     common=common[(common>=target-pd.Timedelta(days=14))&(common<=target+pd.Timedelta(days=14))]
     common=common[base.loc[common,COLS[:4]].notna().all(axis=1)&candidate.loc[common,COLS[:4]].notna().all(axis=1)]
@@ -201,9 +312,16 @@ def patch_daily(base, candidate, target):
         return base,False,'前後の照合足不足'
     rel=(candidate.loc[common,COLS[:4]]/base.loc[common,COLS[:4]]-1).abs()
     if not (rel<=PATCH_TOL).all().all(): return base,False,'日足の前後OHLC不一致'
-    out=pd.concat([base,candidate.loc[[target],COLS]]).sort_index()
+    out=pd.concat([base,candidate.loc[[target],COLS]]).sort_index(); out.attrs=dict(base.attrs)
     if len(price_jumps(out).difference(price_jumps(base))): return base,False,'補助足で新たな価格急変'
     return out,True,'前後OHLC照合済み'
+
+
+def official_reference(ticker, target):
+    target=pd.Timestamp(target)
+    if target==JPX_REFERENCE_DATE and ticker in JPX_REFERENCE: return JPX_REFERENCE[ticker],JPX_REFERENCE_URL
+    if target==JPX_SECOND_DATE and ticker in JPX_SECOND: return JPX_SECOND[ticker],JPX_SECOND_URL
+    return None,None
 
 
 def official_gap_patch(base, provider_raw, ticker, target, schedule):
@@ -212,7 +330,8 @@ def official_gap_patch(base, provider_raw, ticker, target, schedule):
     The app never manufactures an OHLC or assumes a missing day was a holiday.
     """
     target=pd.Timestamp(target)
-    if target!=JPX_REFERENCE_DATE or ticker not in JPX_REFERENCE or target in base.index:
+    ref,_=official_reference(ticker,target)
+    if ref is None or target in base.index:
         return base,False,'公式補助対象外／既存足あり'
     if target not in schedule.index or not {'Adj Close','Dividends','Stock Splits'}.issubset(provider_raw.columns):
         return base,False,'公式補助：取引日／調整情報不足'
@@ -221,7 +340,7 @@ def official_gap_patch(base, provider_raw, ticker, target, schedule):
     ds=prev.append(nxt); raw=provider_raw.reindex(ds); adj=base.reindex(ds)
     if raw[COLS[:4]+['Adj Close','Dividends','Stock Splits']].isna().any().any() or adj[COLS[:4]].isna().any().any():
         return base,False,'公式補助：前後日足が不足'
-    o,h,l,c,prev_c=JPX_REFERENCE[ticker]
+    o,h,l,c,prev_c=ref
     if abs(raw.Close.iloc[0]/prev_c-1)>PATCH_TOL:
         return base,False,'公式補助：東証の前日終値と取得元が不一致'
     factor=raw['Adj Close']/raw.Close
@@ -238,7 +357,7 @@ def official_gap_patch(base, provider_raw, ticker, target, schedule):
         if not ((actual[COLS[:4]].astype(float)/pd.Series([o,h,l,c],index=COLS[:4])-1).abs()<=PATCH_TOL).all():
             return base,False,'公式補助：対象日の四本値が不一致'
     f=float(factor.median()); row=pd.DataFrame([[o*f,h*f,l*f,c*f,np.nan]],columns=COLS,index=[target])
-    out=pd.concat([base,row]).sort_index()
+    out=pd.concat([base,row]).sort_index(); out.attrs=dict(base.attrs)
     if len(price_jumps(out).difference(price_jumps(base))): return base,False,'公式補助：新たな価格急変'
     return out,True,'東証公式OHLC・前日終値・前後調整係数を照合（出来高は不明のまま）'
 
@@ -394,7 +513,7 @@ def download_prices(tickers, cutoff, schedule):
                             group_by='ticker',progress=False,threads=4,timeout=20)
         except Exception: pass
         for t in batch:
-            x=None; notes=[]; source='一括・日付指定'; tried=False; patched=[]; failed=[]; initial_jumps=[]
+            x=None; notes=[]; source='一括・日付指定'; tried=False; patched=[]; failed=[]; initial_jumps=[]; before_split=None; split_note='対象外'; split_raw=None
             try:
                 if len(batch)>1 and raw is not None and not isinstance(raw.columns,pd.MultiIndex): raise ValueError('一括取得の銘柄別列が不足')
                 x=clean_frame(raw,t).loc[:cutoff]
@@ -402,14 +521,27 @@ def download_prices(tickers, cutoff, schedule):
                 score=quality_score(x,schedule,cutoff); initial_jumps=list(price_jumps(x))
             except Exception as e: notes.append('一括取得: '+str(e)); x=None; score=None
             obj=yf.Ticker(t)
+            if t in KNOWN_SPLITS and x is not None and cutoff>=SPLIT_EFFECTIVE:
+                before_split=x.copy()
+                try:
+                    split_raw=raw_history(obj.history(start='2026-03-20',end='2026-04-10',interval='1d',auto_adjust=False,repair=False,actions=True,timeout=20),t).loc[:cutoff]
+                except Exception as e: notes.append('分割照合用未調整価格: '+str(e))
             needs=lambda: score is None or not all(score[:3]) or score[3]<252 or bool(len(price_jumps(x)))
             if needs():
                 tried=True
-                for opts,method in [({'start':start,'end':end},'個別・日付指定 repair=True'),({'period':'max'},'個別・最大期間 repair=True')]:
+                for opts,method in [({'start':start,'end':end},'個別・日付指定 repair=True'),({'period':'max'},'個別・最大期間 repair=True'),({'start':start,'end':end},'個別・日付指定 repair=False')]:
                     if not needs(): break
                     try:
-                        y=clean_frame(obj.history(**opts,interval='1d',auto_adjust=True,repair=True,actions=True,timeout=20),t).loc[start:cutoff]
+                        y=clean_frame(obj.history(**opts,interval='1d',auto_adjust=True,repair=method.endswith('True'),actions=True,timeout=20),t).loc[start:cutoff]
                         if y.empty: raise ValueError('確定足なし')
+                        if t in KNOWN_SPLITS and cutoff>=SPLIT_EFFECTIVE:
+                            if before_split is None: before_split=y.copy()
+                            y2,ok,why=normalize_known_split(y,t,split_raw)
+                            # A clean provider repair may be adopted only with matching JPX anchor scales.
+                            if ok: y=y2; notes.append(method+' '+why)
+                            audit=split_anchor_audit(y,t)
+                            if len(audit)!=4 or not (audit['OHLC倍率最大誤差(%)']<=PATCH_TOL*100).all() or not .80<=audit['OHLC倍率'].iloc[-1]<=1.02 or not ((audit['OHLC倍率']/audit['OHLC倍率'].iloc[-1]-1).abs()<=PATCH_TOL).all():
+                                notes.append(method+'：東証分割価格照合不一致／不足'); continue
                         sy=quality_score(y,schedule,cutoff)
                         # A provider revision may change history, but not the latest
                         # price scale. Use one whole response; never splice corrections.
@@ -418,6 +550,19 @@ def download_prices(tickers, cutoff, schedule):
                             notes.append(method+'：直近終値の尺度不一致（採用せず）'); continue
                         if score is None or sy>score: x,score,source=y,sy,method
                     except Exception as e: notes.append(method+': '+str(e))
+            if t in KNOWN_SPLITS and x is not None and cutoff>=SPLIT_EFFECTIVE:
+                if before_split is None: before_split=x.copy()
+                fixed,ok,split_note=normalize_known_split(x,t,split_raw)
+                if ok and quality_score(fixed,schedule,cutoff)>quality_score(x,schedule,cutoff):
+                    x=fixed; source+='＋東証分割尺度補正'
+                # Even a continuous provider series must agree with actual JPX prices.
+                audit=split_anchor_audit(x,t)
+                pass_anchor=(len(audit)==4 and (audit['OHLC倍率最大誤差(%)']<=PATCH_TOL*100).all() and .80<=audit['OHLC倍率'].iloc[-1]<=1.02 and ((audit['OHLC倍率']/audit['OHLC倍率'].iloc[-1]-1).abs()<=PATCH_TOL).all())
+                if pass_anchor and not len(price_jumps(x)):
+                    split_note=('東証4日OHLC照合済み（提供元価格／補正後）' if not ok else split_note)
+                else:
+                    x.attrs['price_alert_dates']=[str(SPLIT_EFFECTIVE.date())]
+                    split_note='保留：'+split_note
             if x is None: errors[t]='／'.join(notes) or '価格データなし'; diagnostics[t]={'取得方式':'取得失敗','取得時の注記':errors[t]}; continue
             # Bounded focused recovery, first for recent missing sessions, then cloud inputs.
             gaps=missing_days(x,schedule,cutoff)
@@ -429,7 +574,15 @@ def download_prices(tickers, cutoff, schedule):
                         x,done,reason=patch_daily(x,y,target)
                         if done: patched.append(f'{target.date()} (repair={repair})'); break
                     except Exception as e: reason=str(e)
-                if not done and target==JPX_REFERENCE_DATE and t in JPX_REFERENCE:
+                if not done:
+                    try:
+                        rr=raw_history(obj.history(start=(target-pd.Timedelta(days=14)).strftime('%Y-%m-%d'),end=min(cutoff+pd.Timedelta(days=1),target+pd.Timedelta(days=15)).strftime('%Y-%m-%d'),interval='1d',auto_adjust=False,repair=False,actions=True,timeout=20),t)
+                        if 'Adj Close' in rr:
+                            z=rr[COLS].copy(); z[COLS[:4]]=rr[COLS[:4]].mul(rr['Adj Close']/rr.Close,axis=0)
+                            x,done,reason=patch_daily(x,z,target)
+                            if done: patched.append(f'{target.date()} 未調整日足＋調整係数（照合済み）')
+                    except Exception as e: reason='未調整日足：'+str(e)
+                if not done and official_reference(t,target)[0] is not None:
                     try:
                         rr=raw_history(obj.history(start=(target-pd.Timedelta(days=14)).strftime('%Y-%m-%d'),end=min(cutoff+pd.Timedelta(days=1),target+pd.Timedelta(days=15)).strftime('%Y-%m-%d'),interval='1d',auto_adjust=False,repair=False,actions=True,timeout=20),t)
                         x,done,reason=official_gap_patch(x,rr,t,target,schedule)
@@ -437,13 +590,24 @@ def download_prices(tickers, cutoff, schedule):
                     except Exception as e: reason='公式補助：'+str(e)
                 if not done: failed.append(f'{target.date()} {reason}')
             score=quality_score(x,schedule,cutoff); data[t]=x
+            split_before=[]; split_after=[]; split_plot=[]
+            if before_split is not None:
+                split_before=split_anchor_audit(before_split,t).to_dict('records'); split_after=split_anchor_audit(x,t).to_dict('records')
+                pp=pd.concat([before_split.Close.rename('修復前'),x.Close.rename('採用後')],axis=1).loc['2026-03-16':'2026-04-17']
+                split_plot=[{'日付':str(dt.date()),'修復前':float(r['修復前']),'採用後':float(r['採用後'])} for dt,r in pp.iterrows()]
+                x.attrs['split_audit_before']=split_before; x.attrs['split_audit_after']=split_after; x.attrs['split_plot']=split_plot
+
             diagnostics[t]={'取得方式':source,'個別再取得実施':tried,'取得時の注記':'／'.join(notes) or 'なし',
               '初回価格急変日':'、'.join(str(d.date()) for d in initial_jumps) or 'なし',
               'カレンダー外日足数':int((~x.index.isin(schedule.index)).sum()),'カレンダー外日足日（最大5）':'、'.join(x.index[~x.index.isin(schedule.index)][-5:].strftime('%Y-%m-%d')) or 'なし',
               '欠損日限定復旧本数':len(patched),'欠損日限定復旧詳細':'、'.join(patched) or 'なし',
               '欠損日限定未復旧':'／'.join(failed) or 'なし','欠損日再取得上限':'1銘柄6日・各2方式＋対象日の東証公式補助',
-              '東証公式補助本数':sum('JPX公式' in q for q in patched),'東証公式補助出典':JPX_REFERENCE_URL if t in JPX_REFERENCE else '対象外',
-              '公式分割情報':f'{KNOWN_SPLITS[t][0]} 効力発生・1対{KNOWN_SPLITS[t][1]}（自動倍率補正なし）' if t in KNOWN_SPLITS else '個別の公式情報は未確認'}
+              '東証公式補助本数':sum('JPX公式' in q for q in patched),'東証公式補助出典':' ／ '.join([u for dt,u in [(JPX_REFERENCE_DATE,JPX_REFERENCE_URL),(JPX_SECOND_DATE,JPX_SECOND_URL)] if official_reference(t,dt)[0] is not None]) or '対象外',
+              '公式分割情報':f'{KNOWN_SPLITS[t][0]} 効力発生・1対{KNOWN_SPLITS[t][1]}（権利落ち3/30）' if t in KNOWN_SPLITS else '個別の公式情報は未確認'}
+            diagnostics[t]['分割照合・修復結果']=split_note
+            diagnostics[t]['分割前後公式照合本数']=len(split_after)
+            diagnostics[t]['分割前後補正前倍率']='、'.join(f'{r["日付"]} {r["OHLC倍率"]:.6g}' for r in split_before) or '対象外／未取得'
+            diagnostics[t]['分割前後採用後倍率']='、'.join(f'{r["日付"]} {r["OHLC倍率"]:.6g}' for r in split_after) or '対象外／未取得'
             if not score[2]:
                 bundle={}
                 for key,interval,adjusted in [('adjusted','1wk',True),('raw_weekly','1wk',False),('raw_daily','1d',False)]:
@@ -618,7 +782,8 @@ def rs_panel(ratios, sessions, lookback=180, common_start=False):
     # chart choose the first common valid date, and explicitly show it.
     base=idx[0]
     if common_start and ratios:
-        ok=pd.concat([r.reindex(idx).notna() for r in ratios.values()],axis=1).all(axis=1)
+        usable=[r for r in ratios.values() if finite(r.reindex(idx).iloc[-1])]
+        ok=pd.concat([r.reindex(idx).notna() for r in usable],axis=1).all(axis=1) if usable else pd.Series(False,index=idx)
         if ok.any(): base=ok.index[ok][0]; idx=idx[idx>=base]; data=pd.DataFrame(index=idx)
     for name,r in ratios.items():
         v=r.reindex(idx); ref=v.iloc[0]
@@ -645,6 +810,37 @@ def rs_audit(asset,comparisons):
                          '期間開始日':str(asset.index[-n-1].date()) if len(asset)>n else '不足',
                          '期間終了日':str(asset.index[-1].date()) if len(asset) else '不足','有効比率本数':int(r.tail(n+1).count())})
     return pd.DataFrame(rows)
+
+
+def rs_coverage_view(ratios,sessions,lookback,base):
+    idx=pd.DatetimeIndex(sessions)[-int(lookback):]
+    rows=[]
+    for name,r in ratios.items():
+        q=r.reindex(idx); good=q.dropna()
+        rows.append({'比較先':name,'指定営業日':int(lookback),'有効本数':int(q.count()),'最初の有効日':str(good.index[0].date()) if len(good) else 'なし','最終有効日':str(good.index[-1].date()) if len(good) else 'なし','共通基準日':str(base.date()) if base is not None else 'なし'})
+    if rows and any(r['有効本数']<lookback for r in rows):
+        st.warning('指定期間の一部に不足があります。実際の共通基準日から表示し、不明区間を接続しません。期間を短縮しても元データが復旧したことにはなりません。')
+    with st.expander('RSの有効期間・表示本数'): st.dataframe(pd.DataFrame(rows),hide_index=True,use_container_width=True)
+
+
+def split_quality_view(data):
+    """Real before/after prices with independent official exchange close."""
+    for t in KNOWN_SPLITS:
+        if t not in data: continue
+        raw=data[t]; before=raw.attrs.get('split_audit_before',[]); after=raw.attrs.get('split_audit_after',[]); plot=raw.attrs.get('split_plot',[])
+        with st.expander(f'{t} 分割前後の価格・公式照合',expanded=False):
+            st.caption('東証の終値は分割後1口当たりへ換算した配当未調整値。採用価格は配当調整後なので一定の差があり得ます。')
+            if before: st.write('修復前'); st.dataframe(pd.DataFrame(before),hide_index=True,use_container_width=True)
+            if after: st.write('採用後'); st.dataframe(pd.DataFrame(after),hide_index=True,use_container_width=True)
+            if plot:
+                df=pd.DataFrame(plot); fig=go.Figure()
+                for col in ['修復前','採用後']:
+                    fig.add_trace(go.Scatter(x=df['日付'],y=df[col],name=col,connectgaps=False))
+                refs=SPLIT_ANCHORS[t]; fig.add_trace(go.Scatter(x=list(refs),y=[v[3] for v in refs.values()],name='東証換算終値（配当未調整）',mode='markers',marker=dict(size=9)))
+                fig.update_yaxes(type='log'); st.plotly_chart(style(fig,f'{t} 分割前後の実取得価格（対数目盛）',380,'価格'),use_container_width=True,key='split_'+t)
+                st.download_button('分割前後比較CSV',df.to_csv(index=False).encode('utf-8-sig'),t+'_split.csv','text/csv',key='splitcsv_'+t)
+            else: st.info('分割周辺の比較用データなし')
+            for day,url in SPLIT_SOURCE_URLS.items(): st.markdown(f'[{day} 東証株式相場表]({url})')
 
 
 def rs_plot(data,names,title,base,show_ma=True,height=400):
@@ -676,7 +872,7 @@ def rs_detail(asset,comparisons,title,lookback,key):
     if base is None or not len(panel.columns): st.warning('RSラインの共通基準日・最終日のデータ不足。短い表示期間もお試しください。')
     else:
         st.plotly_chart(rs_plot(panel,ratios,title,base),use_container_width=True,key=key+'_rs')
-        st.caption(f'全表示線の共通基準日：{base.date()}｜最終日：{panel.index[-1].date()}｜実線RS・点線20日平均・破線50日平均。欠損は線を結びません。')
+        st.caption(f'指定 {lookback}営業日｜実表示 {len(panel)}営業日｜共通基準日：{base.date()}｜最終日：{panel.index[-1].date()}｜実線RS・点線20日平均・破線50日平均。欠損は線を結びません。')
         if omitted: st.warning('表示できない比較先：'+'、'.join(omitted))
         # Price and benchmark rebased to the SAME date as the RS line.
         fig=go.Figure(); out=panel.copy()
@@ -697,6 +893,7 @@ def rs_detail(asset,comparisons,title,lookback,key):
         st.plotly_chart(style(fig2,'20営業日RSの推移（順位表と同じ計算）',340,'20日RS（%）'),use_container_width=True,key=key+'_rolling')
         st.caption('基準100のRSラインと20日RS（%）は意味が異なります。後者の最新値は20日RS順位と一致します。')
         st.download_button('RSライン・比較価格のCSV',out.to_csv(index_label='日付').encode('utf-8-sig'),key+'_rs.csv','text/csv',key=key+'_csv')
+    rs_coverage_view(ratios,asset.index,lookback,base if len(panel.columns) else None)
     with st.expander('RSの計算検算（5・20・60営業日）'):
         st.dataframe(rs_audit(asset,comparisons),hide_index=True,use_container_width=True)
         st.caption('RS＝（銘柄終値÷比較先終値）の期間変化率。検算値＝（1+銘柄騰落率）÷（1+比較先騰落率）−1。差はほぼ0が正常。価格急変・欠損区間は検算も保留。')
@@ -796,6 +993,8 @@ def explain(row):
 
 
 def report_row(r):
+    r=dict(r)
+    if r.get('正式ステージ判定')=='判定可能': r['暫定進行区分']='対象外（正式分類済み）'
     return '｜'.join(f'{k} '+('対象外（ETF自身）' if k=='20日対セクターRS(%)' and r.get('対セクターRSの適用')=='対象外（ETF自身）' else fmt(v,3 if 'CMF' in k or '上昇率' in k else 2,signed=True) if isinstance(v,(float,np.floating)) else str(v)) for k,v in r.items())
 
 
@@ -1079,6 +1278,11 @@ def auto_report(summary,stock_table,mx,mw,unit,asof,expected,market):
 def main():
     st.set_page_config(page_title='日米セクター改善・第2ステージ探索',page_icon='📈',layout='wide')
     st.title('日米セクター改善・第2ステージ探索'); st.caption(f'v{VERSION}｜市場 → セクター → 個別株 → 自動分析（ChatGPT不要）')
+    try:
+        import scipy
+        st.caption(f'株価修復ライブラリ SciPy {scipy.__version__}：利用可能')
+    except ImportError:
+        st.error('SciPyが不足しています。requirements.txtをv3.3版に置き換えて再起動してください。通常取得・公式補助は可能ですがrepair=Trueが失敗する場合があります。')
     with st.sidebar:
         st.header('分析設定'); market=st.radio('分析する市場',['米国株','日本株'])
         sectors,benchmark,bname,calendar,tz,unit=CONFIG[market]
@@ -1103,6 +1307,9 @@ def main():
     if observed.empty: st.error('市場の確定足がありません'); return
     asof=observed[-1]; sessions=closed[closed<=asof]
     market_raw=align(data[benchmark],sessions); market_df=safe_prices(market_raw); mx=indicators(market_df); mw=weekly_bars(market_df,schedule,asof)
+    market_cloud,mc_used,mc_note=verified_weekly_history(mw,native_weeks.get(benchmark),schedule,asof,observed=market_df)
+    mc=indicators(market_cloud)
+    market_quality={**history_diagnostics(market_raw,market_cloud,asof),'日足由来の週足有効本数':int(mw.Close.count()),'直接週足補助本数':mc_used,'直接週足照合':mc_note,'週足雲上限':last(mc['雲上']),'週足雲下限':last(mc['雲下']),'市場価格急変日':'、'.join(market_df.attrs.get('price_alert_dates',[])[-5:]) or 'なし',**fetch_info.get(benchmark,{})}
     st.info(f'市場の取得済み確定日足：{asof.date()}｜予定上の最新確定足：{expected.date()}（取引終了20分後から対象）')
     if asof!=expected: st.warning('市場データの更新が遅れています。最新の相場を示すものではありません。')
     if market_df.attrs.get('price_alert_dates'):
@@ -1119,14 +1326,14 @@ def main():
     if len(valid)!=len(sectors): st.warning(f'比較可能：{len(valid)}/{len(sectors)}業種。全業種の順位ではありません。欠損銘柄は順位から除外します。')
     with st.expander('データ取得・週足の雲の診断',expanded=bool(len(qualified(summary))<len(summary))):
         st.caption('日米共通：6年取得 → repair=Trueで再取得 → 欠損日限定再取得 → 既知の東証欠損日を公式OHLCで照合 → 直接週足を未調整OHLC・近傍週・調整係数で照合。未確認の価格は推測で補いません。')
-        st.write('**市場ETFの取得・品質診断**'); st.dataframe(pd.DataFrame([{'ETF':benchmark,**history_diagnostics(market_raw,mw,asof),**fetch_info.get(benchmark,{})}]),hide_index=True,use_container_width=True)
+        st.write('**市場ETFの取得・品質診断**'); st.dataframe(pd.DataFrame([{'ETF':benchmark,**market_quality}]),hide_index=True,use_container_width=True)
         st.write('**セクターの取得・品質診断**')
-        diagcols=['ETF','セクター','RS比較可否','正式ステージ判定','基準日一致','日足開始日','日足有効本数','週足予定本数','週足有効本数','週足雲計算区間有効本数','週足雲診断','日足由来の週足有効本数','補助前の雲診断','直接週足補助本数','直接週足照合','直接週足取得','雲計算区間欠損週','直近欠損日（最大10）','価格急変要確認（倍率1.4以上・最大5日）','初回価格急変日','価格品質・銘柄','銘柄価格急変日','市場価格急変日','RS比率急変日','RS直近252日有効本数','RS20日検算差','公式分割情報','カレンダー外日足数','カレンダー外日足日（最大5）','欠損日限定復旧本数','東証公式補助本数','東証公式補助出典','欠損日限定復旧詳細','欠損日限定未復旧','取得方式','個別再取得実施','取得時の注記']
+        diagcols=['ETF','セクター','RS比較可否','正式ステージ判定','基準日一致','日足開始日','日足有効本数','週足予定本数','週足有効本数','週足雲計算区間有効本数','週足雲診断','日足由来の週足有効本数','補助前の雲診断','直接週足補助本数','直接週足照合','直接週足取得','雲計算区間欠損週','直近欠損日（最大10）','価格急変要確認（倍率1.4以上・最大5日）','初回価格急変日','価格品質・銘柄','銘柄価格急変日','市場価格急変日','RS比率急変日','RS直近252日有効本数','RS20日検算差','公式分割情報','分割照合・修復結果','分割前後公式照合本数','分割前後補正前倍率','分割前後採用後倍率','カレンダー外日足数','カレンダー外日足日（最大5）','欠損日限定復旧本数','東証公式補助本数','東証公式補助出典','欠損日限定復旧詳細','欠損日限定未復旧','取得方式','個別再取得実施','取得時の注記']
         st.dataframe(summary[[k for k in diagcols if k in summary]],hide_index=True,use_container_width=True)
         st.caption('週足雲の52本区間は26週前までの52確定週。欠損週を削除して期間を詰めません。価格の1.4倍以上または逆数以下の急変・日中高安比1.4以上は警戒目安（実際の急変も含む）。未解決区間は指標から除外します。')
         st.markdown('[1306・1629の分割に関する公式資料](https://nextfunds.jp/news/2026/pd_260330a.html) ｜ [2025年10月24日 東証株式相場表 p.1-172]('+JPX_REFERENCE_URL+')')
-        st.caption('日本株の既知の欠損日についてだけ公式相場表のOHLCを内蔵し、前日終値・前後調整係数と一致するときに補助します。その他の日は共通復旧処理を使います。')
-        st.download_button('データ品質診断CSV',summary[[k for k in diagcols if k in summary]].to_csv(index=False).encode('utf-8-sig'),f'quality_{market}.csv','text/csv')
+        st.caption('日本株の既知の欠損日についてだけ公式相場表のOHLCを内蔵し、前日終値・前後調整係数と一致するときに補助します。その他の日は共通復旧処理を使います。'); st.markdown('[2025年12月17日 東証株式相場表 p.1-172]('+JPX_SECOND_URL+')'); split_quality_view(data)
+        market_diag={'ETF':benchmark,'セクター':'市場ETF',**market_quality}; export=pd.concat([pd.DataFrame([market_diag]),summary[[k for k in diagcols if k in summary]]],ignore_index=True); st.download_button('データ品質診断CSV（市場ETFを含む）',export.to_csv(index=False).encode('utf-8-sig'),f'quality_{market}.csv','text/csv')
     if errors:
         with st.expander('取得エラー'): st.write(errors)
     a,b,c,e,d=st.tabs(['① 市場とセクター','② 指標と週足の壁','③ セクター内の個別株','④ 自動分析レポート','⑤ ChatGPTに相談（任意）'])
@@ -1138,6 +1345,11 @@ def main():
             elif last(mw.Close)>last(wm) and delta>0: st.success('市場は週足で上昇基調です。')
             else: st.info('市場の週足は移行中、または条件が混在しています。')
         st.plotly_chart(price_chart(market_df,'市場全体｜日足',unit),use_container_width=True)
+        with st.expander('市場ETFの週足・一目均衡表'):
+            mw_chart=mw.copy()
+            if mc_used: mw_chart['補助雲A']=mc['雲A'].reindex(mw.index); mw_chart['補助雲B']=mc['雲B'].reindex(mw.index)
+            st.plotly_chart(price_chart(mw_chart,'市場全体｜確定週足',unit,True),use_container_width=True)
+            st.caption(f'週足雲上限 {fmt(last(mc["雲上"]))}｜週足雲下限 {fmt(last(mc["雲下"]))}｜雲計算区間 {market_quality["週足雲計算区間有効本数"]}/52週')
         st.subheader(f'{len(sectors)}セクターの比較'); st.caption('RSは市場に対する価格比の変化率です。市場との差は騰落率の単純な差で、RSとは異なります。')
         if valid:
             ranked=summary[summary[rankcol].notna()].copy(); labels=ranked['セクター']+' '+ranked.ETF.str.replace('.T','',regex=False)
@@ -1151,10 +1363,10 @@ def main():
         st.download_button('セクター比較CSVを保存',summary.to_csv(index=False).encode('utf-8-sig'),f'sectors_{market}.csv','text/csv')
         st.markdown('**RSラインの比較（全セクター）**')
         ratios={sectors[t]:rs_ratio(aligned[t].Close.reindex(market_df.index),market_df.Close) for t in valid}
-        panel,base,omitted=rs_panel(ratios,market_df.index,rs_days)
+        panel,base,omitted=rs_panel(ratios,market_df.index,rs_days,common_start=True)
         if len(panel.columns):
             st.plotly_chart(rs_plot(panel,ratios,'全業種の相対強度',base,False,560),use_container_width=True)
-            st.caption(f'共通基準日 {base.date()}｜最終日 {panel.index[-1].date()}｜全線が同一日の100から開始。RS=価格比の変化、上昇線は市場より強い。')
+            st.caption(f'指定 {rs_days}営業日｜実表示 {len(panel)}営業日｜共通基準日 {base.date()}｜最終日 {panel.index[-1].date()}｜全線が同一日の100から開始。RS=価格比の変化、上昇線は市場より強い。')
             rolling=pd.DataFrame({name:rolling_rs(r,lookback).reindex(panel.index) for name,r in ratios.items() if name in panel})
             fig2=go.Figure()
             for name in rolling: fig2.add_trace(go.Scatter(x=rolling.index,y=rolling[name],name=name,connectgaps=False))
@@ -1163,8 +1375,9 @@ def main():
             for name in rolling: panel[f'{name} {lookback}営業日RS(%)']=rolling[name]
             st.download_button('全セクターRSラインのCSV',panel.to_csv(index_label='日付').encode('utf-8-sig'),f'rs_{market}.csv','text/csv')
         else: st.warning('指定期間の共通基準日から表示できるRSラインがありません。短い期間をお試しください。')
+        rs_coverage_view(ratios,market_df.index,rs_days,base if len(panel.columns) else None)
         if omitted: st.warning('基準日・最終日不足／急変で表示対象外：'+'、'.join(omitted)+'。順位とグラフの表示対象は異なる場合があります。')
-        st.write('市場より底堅い＝市場より下がりにくい場合も含みます。状態はv3.2の18条件判定です。暫定区分は正式判定と分離しています。旧4/5条件は詳細数値に保存しています。④に自動分析があります。')
+        st.write('市場より底堅い＝市場より下がりにくい場合も含みます。状態はv3.3の18条件判定です。暫定区分は正式判定と分離しています。旧4/5条件は詳細数値に保存しています。④に自動分析があります。')
         rank_chart(summary,'30週線4週上昇率(%)','30週移動平均線の4週間上昇率',key='main_slope')
         matrix_chart(summary,key='main_matrix')
         progression_chart(summary,key='main_progress')
@@ -1276,7 +1489,7 @@ def main():
                 if pick: stock_report=f'個別株 {pick}（価格未取得）'
             report='\n'.join([f'【{market}市場・セクター改善の相談 v{VERSION}】',f'分析日：{asof.date()}／予定最新確定日：{expected.date()}／通貨：{unit}',
                 f'市場 {bname}｜日終値 {fmt(last(mx.Close))}｜週終値 {fmt(last(mw.Close))}｜20日 {fmt(ret(mx.Close,20),suffix="%",signed=True)}｜30週線 {fmt(last(mw.Close.rolling(30).mean()))}｜30週線4週変化 {fmt(last(mw.Close.rolling(30).mean().diff(4)),signed=True)}｜252日高値から {fmt(last((mx.Close/mx.High.rolling(252).max()-1)*100),suffix="%")}',
-                '【市場ETFの取得・品質診断】',report_row({**history_diagnostics(market_raw,mw,asof),**fetch_info.get(benchmark,{}),'市場価格急変日':'、'.join(market_df.attrs.get('price_alert_dates',[])[-5:]) or 'なし'}),f'【{len(sectors)}セクターの状況】比較可能 {len(valid)}業種',*[report_row(r.to_dict()) for _,r in summary.iterrows()],
+                '【市場ETFの取得・品質診断】',report_row({**market_quality,'市場価格急変日':'、'.join(market_df.attrs.get('price_alert_dates',[])[-5:]) or 'なし'}),f'【{len(sectors)}セクターの状況】比較可能 {len(valid)}業種',*[report_row(r.to_dict()) for _,r in summary.iterrows()],
                 '【選択セクター】',f'{selected} {sectors[selected]}',report_row(details[selected][0]),stock_report,
                 '【ChatGPTへのお願い】', 'このデータだけを使い、初心者向けの自然な日本語で最初に結論を説明してください。市場全体、業種の改善、RS・CMF・OBV・A/D、週足の抵抗、第2ステージ成立・未成立条件を分けてください。データ不足や日付不一致を明記し、資金流入や利益を保証せず、事実と解釈を区別してください。'])
             st.code(report,language=None); st.download_button('相談文をテキストで保存',report.encode('utf-8'),f'consult_{market}.txt','text/plain')

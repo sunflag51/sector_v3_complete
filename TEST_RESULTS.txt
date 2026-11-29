@@ -15,8 +15,15 @@ test_rs_formula_chart_and_rolling_agree (test_v32.QualityAndRSTests.test_rs_form
 test_rs_gaps_and_baselines (test_v32.QualityAndRSTests.test_rs_gaps_and_baselines) ... ok
 test_split_discontinuity_both_market_and_asset (test_v32.QualityAndRSTests.test_split_discontinuity_both_market_and_asset) ... ok
 test_targeted_gap_patch (test_v32.QualityAndRSTests.test_targeted_gap_patch) ... ok
+test_already_adjusted_not_adjusted_twice (test_v33.Tests33.test_already_adjusted_not_adjusted_twice) ... ok
+test_both_official_splits_two_discontinuities (test_v33.Tests33.test_both_official_splits_two_discontinuities) ... ok
+test_download_fallback_without_repair_dependency (test_v33.Tests33.test_download_fallback_without_repair_dependency) ... ok
+test_new_official_finance_gap (test_v33.Tests33.test_new_official_finance_gap) ... ok
+test_old_regime_normalization_and_volume_unknown (test_v33.Tests33.test_old_regime_normalization_and_volume_unknown) ... ok
+test_refuses_unverified_data (test_v33.Tests33.test_refuses_unverified_data) ... ok
+test_rs_common_date_with_partial_coverage (test_v33.Tests33.test_rs_common_date_with_partial_coverage) ... ok
 
 ----------------------------------------------------------------------
-Ran 17 tests in 5.778s
+Ran 24 tests in 14.757s
 
 OK
