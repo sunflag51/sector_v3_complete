@@ -1,0 +1,22 @@
+test_full_same_rules (test_v31.Tests.test_full_same_rules) ... ok
+test_historical_gap (test_v31.Tests.test_historical_gap) ... ok
+test_no_future_week (test_v31.Tests.test_no_future_week) ... ok
+test_report_and_charts (test_v31.Tests.test_report_and_charts) ... ok
+test_retry (test_v31.Tests.test_retry) ... ok
+test_short_history_and_verified_weekly (test_v31.Tests.test_short_history_and_verified_weekly) ... ok
+test_short_week (test_v31.Tests.test_short_week) ... ok
+test_stale_no_rank (test_v31.Tests.test_stale_no_rank) ... ok
+test_official_gap_recovery_production_download (test_v32.QualityAndRSTests.test_official_gap_recovery_production_download) ... ok
+test_official_reference_all_16 (test_v32.QualityAndRSTests.test_official_reference_all_16) ... ok
+test_ratio_jump_without_individual_40_percent_break (test_v32.QualityAndRSTests.test_ratio_jump_without_individual_40_percent_break) ... ok
+test_raw_week_local_verification (test_v32.QualityAndRSTests.test_raw_week_local_verification) ... ok
+test_raw_week_refuse_distribution_or_wrong_scale (test_v32.QualityAndRSTests.test_raw_week_refuse_distribution_or_wrong_scale) ... ok
+test_rs_formula_chart_and_rolling_agree (test_v32.QualityAndRSTests.test_rs_formula_chart_and_rolling_agree) ... ok
+test_rs_gaps_and_baselines (test_v32.QualityAndRSTests.test_rs_gaps_and_baselines) ... ok
+test_split_discontinuity_both_market_and_asset (test_v32.QualityAndRSTests.test_split_discontinuity_both_market_and_asset) ... ok
+test_targeted_gap_patch (test_v32.QualityAndRSTests.test_targeted_gap_patch) ... ok
+
+----------------------------------------------------------------------
+Ran 17 tests in 5.778s
+
+OK
